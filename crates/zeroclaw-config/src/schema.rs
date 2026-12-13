@@ -22226,7 +22226,11 @@ impl ChannelConfig for VoiceWakeConfig {
 }
 
 /// Nostr channel configuration (NIP-04 + NIP-17 private messages)
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+///
+/// `Default` is implemented below rather than derived, so that
+/// `approval_timeout_secs` takes its serde default instead of `0`, an
+/// already-elapsed deadline that would deny every approval.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels.nostr"]
 pub struct NostrConfig {
@@ -22247,11 +22251,28 @@ pub struct NostrConfig {
     #[serde(default = "default_nostr_relays")]
     pub relays: Vec<String>,
 
+    /// Seconds to wait for operator approval on `always_ask` tools before auto-denying.
+    #[tab(Behavior)]
+    #[serde(default = "default_channel_approval_timeout_secs")]
+    pub approval_timeout_secs: u64,
+
     /// Tools excluded from this channel's tool spec. When set, these tools
     /// are not exposed to the model when responding via this channel.
     #[tab(Behavior)]
     #[serde(default)]
     pub excluded_tools: Vec<String>,
+}
+
+impl Default for NostrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            private_key: String::new(),
+            relays: Vec::new(),
+            approval_timeout_secs: default_channel_approval_timeout_secs(),
+            excluded_tools: Vec::new(),
+        }
+    }
 }
 
 impl ChannelConfig for NostrConfig {
