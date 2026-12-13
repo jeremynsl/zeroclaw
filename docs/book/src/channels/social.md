@@ -38,6 +38,7 @@ worse than one it answers five seconds late.
 - **Outbound:** same kinds. Zap handling is experimental.
 - **Relays:** the agent connects to all listed relays; use 3–5 for reliability. If `relays` is omitted, ZeroClaw connects to a built-in set of popular public relays.
 - **Restarts:** DMs sent while the channel was stopped are answered when it starts again. The channel keeps its inbox position in `<data_dir>/state/nostr/<alias>.json`; the first start without that file skips older history.
+- **Long replies:** a reply too large for one encrypted DM is sent as up to 60 DMs, each dated one second after the one before so clients show them in order; a longer reply is refused before any part is sent.
 
 ## Twitter / X
 
