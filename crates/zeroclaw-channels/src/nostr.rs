@@ -222,8 +222,10 @@ const APPROVAL_CLAIM_GRACE: Duration = Duration::from_secs(5);
 /// the runtime's deny.
 const APPROVAL_NOTICE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Length of an approval code.
-const APPROVAL_CODE_LEN: usize = 6;
+/// A bare `approve` or `deny` sent as a new message resolves the only pending
+/// prompt only when it reached the bot at least this long after the prompt
+/// was sent, so a word typed for an earlier prompt cannot land on a new one.
+const BARE_REPLY_MIN_DELAY: Duration = Duration::from_secs(10);
 
 /// A tool approval prompt waiting for its requester's reply.
 struct PendingNostrApproval {
@@ -233,40 +235,48 @@ struct PendingNostrApproval {
     /// Inner ids of the prompt's DM parts, so a reply tagging one of them
     /// answers this prompt.
     prompt_ids: Vec<String>,
+    /// When the prompt's send completed; `None` while it is being sent.
+    sent_at: Option<tokio::time::Instant>,
 }
 
+/// Pending prompts keyed by their approval number in decimal.
 type PendingApprovals = Arc<tokio::sync::Mutex<HashMap<String, PendingNostrApproval>>>;
 
 /// A DM shaped like an answer to an approval prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ApprovalReply {
-    /// `<word> <code>`, e.g. `approve ab12cd`.
-    Coded {
-        code: String,
+    /// `<word> <number>`, e.g. `approve 12` or `approve #12`.
+    Numbered {
+        number: u64,
         response: ChannelApprovalResponse,
     },
-    /// The word alone. It answers only the prompt it replies to by `e` tag.
+    /// The word alone. See [`NostrChannel::answer_approval_reply`] for what it
+    /// may resolve.
     Bare {
         word: &'static str,
         response: ChannelApprovalResponse,
     },
+    /// `<word> <code>` in the six-character code format of earlier
+    /// versions, delivered by catch-up after an upgrade. It resolves nothing
+    /// and is answered rather than forwarded.
+    LegacyCode { word: &'static str },
 }
 
-/// A random approval code: lowercase letters and digits, with at least one
-/// digit so an ordinary word after "approve" is never taken for a code.
-fn new_approval_code() -> String {
-    use ::rand::RngExt;
-    let mut code: Vec<u8> = crate::util::new_approval_token().into_bytes();
-    if !code.iter().any(u8::is_ascii_digit) {
-        let mut rng = ::rand::rng();
-        let index = rng.random_range(0..code.len());
-        code[index] = b'0' + rng.random_range(0..10u8);
+/// Parse an approval number: decimal digits without a leading zero,
+/// optionally after one `#`. Numbers start at 1, so a leading zero only
+/// appears in an old all-digit code such as `000001`.
+fn parse_approval_number(word: &str) -> Option<u64> {
+    let digits = word.strip_prefix('#').unwrap_or(word);
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    code.into_iter().map(char::from).collect()
+    digits.parse().ok()
 }
 
-fn is_approval_code(word: &str) -> bool {
-    word.len() == APPROVAL_CODE_LEN
+/// Whether `word` has the shape of an earlier version's approval code: six
+/// lowercase letters or digits, at least one a digit.
+fn is_legacy_approval_code(word: &str) -> bool {
+    word.len() == 6
         && word
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
@@ -274,8 +284,9 @@ fn is_approval_code(word: &str) -> bool {
 }
 
 /// Parse a DM as an approval reply: `approve`, `deny` or `always`, optionally
-/// followed by a code, case-insensitive. Words after the code are ignored:
-/// the response type carries no reason. `None` means an ordinary message.
+/// followed by a number, case-insensitive. Words after the number are
+/// ignored: the response type carries no reason. `None` means an ordinary
+/// message.
 fn parse_approval_reply(text: &str) -> Option<ApprovalReply> {
     let lower = text.trim().to_lowercase();
     let mut words = lower.split_whitespace();
@@ -291,25 +302,27 @@ fn parse_approval_reply(text: &str) -> Option<ApprovalReply> {
     match words.next() {
         None => Some(ApprovalReply::Bare { word, response }),
         Some(next) => {
-            let code = next.trim_end_matches(|c: char| c.is_ascii_punctuation());
-            is_approval_code(code).then(|| ApprovalReply::Coded {
-                code: code.to_string(),
-                response,
-            })
+            let number = next.trim_end_matches(|c: char| c.is_ascii_punctuation());
+            match parse_approval_number(number) {
+                Some(number) => Some(ApprovalReply::Numbered { number, response }),
+                None => {
+                    is_legacy_approval_code(number).then_some(ApprovalReply::LegacyCode { word })
+                }
+            }
         }
     }
 }
 
 /// Plain-text approval prompt: heading, batch position, tool, arguments
-/// (which carry any delegate identity) and the coded reply commands.
-fn approval_prompt(code: &str, request: &ChannelApprovalRequest) -> String {
+/// (which carry any delegate identity) and the numbered reply commands.
+fn approval_prompt(number: u64, request: &ChannelApprovalRequest) -> String {
     let heading = get_required_cli_string("channel-approval-heading");
     let tool_label = get_required_cli_string("channel-approval-tool-label");
     let args_label = get_required_cli_string("channel-approval-args-label");
     let position = crate::util::approval_position_line(request.position_counter());
-    let approve_command = format!("{APPROVAL_REPLY_APPROVE} {code}");
-    let deny_command = format!("{APPROVAL_REPLY_DENY} {code}");
-    let always_command = format!("{APPROVAL_REPLY_ALWAYS} {code}");
+    let approve_command = format!("{APPROVAL_REPLY_APPROVE} {number}");
+    let deny_command = format!("{APPROVAL_REPLY_DENY} {number}");
+    let always_command = format!("{APPROVAL_REPLY_ALWAYS} {number}");
     let reply = get_required_cli_string_with_args(
         "channel-approval-reply-instruction-approve-deny",
         &[
@@ -324,12 +337,12 @@ fn approval_prompt(code: &str, request: &ChannelApprovalRequest) -> String {
     )
 }
 
-fn approval_notice(key: &str, code: &str) -> String {
-    get_required_cli_string_with_args(key, &[("code", code)])
+fn approval_notice(key: &str, number: u64) -> String {
+    get_required_cli_string_with_args(key, &[("number", number.to_string().as_str())])
 }
 
-/// Confirmation sent once `response` resolved the prompt `code`.
-fn approval_ack(response: &ChannelApprovalResponse, code: &str) -> String {
+/// Confirmation sent once `response` resolved the prompt `number`.
+fn approval_ack(response: &ChannelApprovalResponse, number: u64) -> String {
     let key = match response {
         ChannelApprovalResponse::Approve => "channel-nostr-approval-approved",
         ChannelApprovalResponse::AlwaysApprove => "channel-nostr-approval-always-approved",
@@ -337,25 +350,26 @@ fn approval_ack(response: &ChannelApprovalResponse, code: &str) -> String {
             "channel-nostr-approval-denied"
         }
     };
-    approval_notice(key, code)
+    approval_notice(key, number)
 }
 
-/// Resolve the prompt `code` for `responder`. Only the prompt's requester
+/// Resolve the prompt `number` for `responder`. Only the prompt's requester
 /// may resolve it; anyone else gets `Rejected` and the prompt stays pending.
 async fn resolve_approval(
     pending: &tokio::sync::Mutex<HashMap<String, PendingNostrApproval>>,
-    code: &str,
+    number: u64,
     responder: &str,
     response: ChannelApprovalResponse,
 ) -> PendingApprovalResolution {
+    let key = number.to_string();
     let mut map = pending.lock().await;
-    let Some(entry) = map.get(code) else {
+    let Some(entry) = map.get(&key) else {
         return PendingApprovalResolution::NotFound;
     };
     if entry.requester != responder {
         return PendingApprovalResolution::Rejected;
     }
-    let Some(entry) = map.remove(code) else {
+    let Some(entry) = map.remove(&key) else {
         return PendingApprovalResolution::NotFound;
     };
     drop(map);
@@ -366,15 +380,33 @@ async fn resolve_approval(
     }
 }
 
+/// Whether a message carries any `e` tag, i.e. replies to some event.
+fn is_reply(tags: &Tags) -> bool {
+    tags.event_ids().next().is_some()
+}
+
 /// The event a message replies to, when it carries exactly one `e` tag.
 /// With several (e.g. a thread root and a parent) the target is ambiguous,
-/// so none is returned and a bare approval word must add its code.
+/// so none is returned.
 fn reply_targets(tags: &Tags) -> Vec<String> {
     let mut ids = tags.event_ids();
     match (ids.next(), ids.next()) {
         (Some(id), None) => vec![id.to_hex()],
         _ => Vec::new(),
     }
+}
+
+/// How an inbound DM reached the bot, which decides what a bare approval
+/// word in it may resolve.
+struct Arrival<'a> {
+    /// Event ids it replies to (see [`reply_targets`]).
+    reply_to: &'a [String],
+    /// Whether it carries any `e` tag, i.e. answers some earlier event
+    /// rather than being typed as a new message.
+    is_reply: bool,
+    /// Bot-local time the listener received it. The sender's `created_at`
+    /// is not used: client clocks are often minutes off.
+    received_at: tokio::time::Instant,
 }
 
 /// What became of an inbound DM.
@@ -408,6 +440,10 @@ struct InboxCursor {
     /// Delivered inner message id (hex) to its own `created_at`, all at or
     /// above `floor`.
     delivered: BTreeMap<String, u64>,
+    /// Lowest tool approval number not yet handed out. Files written before
+    /// approval numbers existed load with 0, read as 1.
+    #[serde(default)]
+    next_approval: u64,
     /// Whether every relay has finished sending stored events in this run.
     /// Until then the floor stays put. Not persisted.
     #[serde(skip)]
@@ -468,7 +504,8 @@ impl InboxCursor {
             .with_context(|| format!("Corrupt Nostr inbox state at {}", path.display()))
     }
 
-    /// Write the cursor atomically (temp file, then rename).
+    /// Write the cursor atomically and durably: temp file synced to disk,
+    /// renamed over the old one, then the directory synced.
     fn save(&self, path: &Path) -> Result<()> {
         let dir = path
             .parent()
@@ -481,12 +518,66 @@ impl InboxCursor {
         }
         let bytes = serde_json::to_vec(self).context("Failed to encode Nostr inbox state")?;
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, path)) {
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, path)?;
+            #[cfg(unix)]
+            std::fs::File::open(dir)?.sync_all()?;
+            Ok(())
+        };
+        if let Err(e) = write() {
             let _ = std::fs::remove_file(&tmp);
             return Err(e).context("Failed to write Nostr inbox state");
         }
         Ok(())
     }
+}
+
+/// The alias's state file. The inbox listener and approval prompts both write
+/// it, each holding `next_approval` while it does, so neither overwrites the
+/// other's part with a stale value.
+struct StateFile<'a> {
+    path: &'a Path,
+    /// Lowest approval number not yet handed out in this process.
+    next_approval: &'a std::sync::Mutex<u64>,
+}
+
+impl StateFile<'_> {
+    /// Save the listener's `cursor`, carrying the approval counter forward.
+    fn save_cursor(&self, cursor: &mut InboxCursor) -> Result<()> {
+        let mut next = lock_counter(self.next_approval);
+        cursor.next_approval = cursor.next_approval.max(*next);
+        *next = cursor.next_approval;
+        cursor.save(self.path)
+    }
+
+    /// Hand out the next approval number, saved before it is returned so a
+    /// restart never hands it out again. Without a state file yet, the
+    /// cursor written is the one a first start would write.
+    fn take_approval_number(&self) -> Result<u64> {
+        let mut next = lock_counter(self.next_approval);
+        let mut state = InboxCursor::load(self.path)?
+            .unwrap_or_else(|| InboxCursor::starting_at(Timestamp::now().as_secs()));
+        let number = state.next_approval.max(*next).max(1);
+        let following = number
+            .checked_add(1)
+            .context("Nostr approval numbers exhausted")?;
+        state.next_approval = following;
+        state.save(self.path)?;
+        *next = following;
+        Ok(number)
+    }
+}
+
+/// The counter's guard. A panic elsewhere cannot leave a bare `u64` in a
+/// broken state, so a poisoned lock is still used.
+fn lock_counter(counter: &std::sync::Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
+    counter
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Track which relays have yet to finish sending stored events for
@@ -542,11 +633,11 @@ fn rumor_message_id(rumor: &UnsignedEvent) -> String {
     .to_hex()
 }
 
-/// Save `cursor` when a state path is configured; a failure is logged and the
+/// Save `cursor` when a state file is configured; a failure is logged and the
 /// in-memory cursor keeps deduplicating for this run.
-fn persist_cursor(cursor: &InboxCursor, state_path: Option<&Path>) {
-    if let Some(path) = state_path
-        && let Err(e) = cursor.save(path)
+fn persist_cursor(cursor: &mut InboxCursor, state_file: Option<&StateFile<'_>>) {
+    if let Some(file) = state_file
+        && let Err(e) = file.save_cursor(cursor)
     {
         ::zeroclaw_log::record!(
             WARN,
@@ -565,7 +656,7 @@ async fn dispatch_and_record(
     tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
     msg: ChannelMessage,
     cursor: &mut InboxCursor,
-    state_path: Option<&Path>,
+    state_file: Option<&StateFile<'_>>,
     inner_id: String,
     created_at: u64,
     now: u64,
@@ -574,7 +665,7 @@ async fn dispatch_and_record(
         return false;
     }
     cursor.record(inner_id, created_at, now);
-    persist_cursor(cursor, state_path);
+    persist_cursor(cursor, state_file);
     true
 }
 
@@ -594,10 +685,14 @@ pub struct NostrChannel {
     /// Data dir holding the inbox cursor. Without it, messages sent while
     /// the channel was down are not caught up after a restart.
     data_dir: Option<PathBuf>,
-    /// Tool approval prompts awaiting a reply, by code. In memory only: a
+    /// Tool approval prompts awaiting a reply, by number. In memory only: a
     /// prompt does not survive a restart, and a late reply to it is answered
     /// as expired.
     pending_approvals: PendingApprovals,
+    /// Lowest approval number not yet handed out in this process. The saved
+    /// counter in the state file is the source of truth across restarts; this
+    /// also serializes writes to that file.
+    next_approval: std::sync::Mutex<u64>,
     /// Seconds to wait for an approval reply before denying. Set from
     /// `channels.nostr.<alias>.approval_timeout_secs`.
     approval_timeout_secs: u64,
@@ -638,6 +733,7 @@ impl NostrChannel {
             sender_protocols: Arc::new(RwLock::new(HashMap::new())),
             data_dir: None,
             pending_approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            next_approval: std::sync::Mutex::new(1),
             approval_timeout_secs: 300,
         })
     }
@@ -660,6 +756,32 @@ impl NostrChannel {
     /// channel handle is bound to.
     pub fn alias(&self) -> &str {
         &self.alias
+    }
+
+    /// Path of this alias's state file, when a data dir is set.
+    fn state_path(&self) -> Option<PathBuf> {
+        self.data_dir
+            .as_deref()
+            .map(|dir| inbox_state_path(dir, &self.alias))
+    }
+
+    /// Hand out the next approval number. With a data dir it is saved before
+    /// it is returned, so a restart never reuses it; without one it is unique
+    /// for this process only.
+    fn take_approval_number(&self) -> Result<u64> {
+        if let Some(path) = self.state_path() {
+            return StateFile {
+                path: &path,
+                next_approval: &self.next_approval,
+            }
+            .take_approval_number();
+        }
+        let mut next = lock_counter(&self.next_approval);
+        let number = (*next).max(1);
+        *next = number
+            .checked_add(1)
+            .context("Nostr approval numbers exhausted")?;
+        Ok(number)
     }
 
     /// Resolve allowed peers at message-time and check whether `pubkey` is
@@ -793,54 +915,88 @@ impl NostrChannel {
         .await
     }
 
-    /// Answer an approval reply from `responder` (hex). A coded reply resolves
-    /// its prompt; a bare word resolves the prompt it replies to by `e` tag
-    /// (`reply_to`), else asks for the code. A code that is unknown, expired
-    /// or not this responder's gets the expired answer. Returns the text to
-    /// send back.
+    /// Answer an approval reply from `responder` (hex) and return the text to
+    /// send back. A numbered reply resolves its prompt; a number that is
+    /// unknown, expired or not this responder's gets the expired answer.
+    ///
+    /// A bare word resolves the prompt its single `e` tag names, `always`
+    /// included, since the tag picks the exact prompt; a tagged word naming
+    /// no pending prompt resolves nothing. Without any tag a bare `approve`
+    /// or `deny` resolves a prompt only when all hold: the listener
+    /// is `live` (past catch-up, so the word is not a replay from before a
+    /// restart), exactly one prompt is pending for this responder (a DM chat
+    /// is its sender), and that prompt's send completed at least
+    /// [`BARE_REPLY_MIN_DELAY`] before the word reached the bot. Bare
+    /// `always` extends beyond this call, so it always needs the number.
+    /// Otherwise the answer asks for the number.
     async fn answer_approval_reply(
         &self,
         responder: &str,
         reply: ApprovalReply,
-        reply_to: &[String],
+        arrival: &Arrival<'_>,
+        live: bool,
     ) -> String {
-        let (code, response) = match reply {
-            ApprovalReply::Coded { code, response } => (code, response),
+        let (number, response) = match reply {
+            ApprovalReply::Numbered { number, response } => (number, response),
+            ApprovalReply::LegacyCode { word } => {
+                return get_required_cli_string_with_args(
+                    "channel-nostr-approval-number-required",
+                    &[("word", word)],
+                );
+            }
             ApprovalReply::Bare { word, response } => {
-                let tagged = self
-                    .pending_approvals
-                    .lock()
-                    .await
-                    .iter()
-                    .find(|(_, entry)| {
+                let target = {
+                    let pending = self.pending_approvals.lock().await;
+                    let tagged = pending.iter().find(|(_, entry)| {
                         entry.requester == responder
-                            && entry.prompt_ids.iter().any(|id| reply_to.contains(id))
-                    })
-                    .map(|(code, _)| code.clone());
-                match tagged {
-                    Some(code) => (code, response),
+                            && entry
+                                .prompt_ids
+                                .iter()
+                                .any(|id| arrival.reply_to.contains(id))
+                    });
+                    match tagged {
+                        Some((key, _)) => Some(key.clone()),
+                        None if live && !arrival.is_reply && word != APPROVAL_REPLY_ALWAYS => {
+                            let mut mine = pending.iter().filter(|(_, e)| e.requester == responder);
+                            match (mine.next(), mine.next()) {
+                                (Some((key, entry)), None)
+                                    if entry.sent_at.is_some_and(|sent| {
+                                        arrival.received_at.saturating_duration_since(sent)
+                                            >= BARE_REPLY_MIN_DELAY
+                                    }) =>
+                                {
+                                    Some(key.clone())
+                                }
+                                _ => None,
+                            }
+                        }
+                        None => None,
+                    }
+                };
+                match target.and_then(|key| key.parse().ok()) {
+                    Some(number) => (number, response),
                     None => {
                         return get_required_cli_string_with_args(
-                            "channel-nostr-approval-code-required",
+                            "channel-nostr-approval-number-required",
                             &[("word", word)],
                         );
                     }
                 }
             }
         };
-        match resolve_approval(&self.pending_approvals, &code, responder, response.clone()).await {
-            PendingApprovalResolution::Resolved => approval_ack(&response, &code),
+        match resolve_approval(&self.pending_approvals, number, responder, response.clone()).await {
+            PendingApprovalResolution::Resolved => approval_ack(&response, number),
             resolution => {
                 if resolution == PendingApprovalResolution::Rejected {
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"code": code})),
+                            .with_attrs(::serde_json::json!({"number": number})),
                         "Nostr approval reply from a sender other than the requester"
                     );
                 }
-                approval_notice("channel-nostr-approval-expired", &code)
+                approval_notice("channel-nostr-approval-expired", number)
             }
         }
     }
@@ -853,22 +1009,22 @@ impl NostrChannel {
         &self,
         tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
         msg: ChannelMessage,
-        reply_to: &[String],
+        arrival: &Arrival<'_>,
         cursor: &mut InboxCursor,
-        state_path: Option<&Path>,
+        state_file: Option<&StateFile<'_>>,
         inner_id: String,
     ) -> Routed {
         let created_at = msg.timestamp;
         let now = Timestamp::now().as_secs();
         if let Some(reply) = parse_approval_reply(&msg.content) {
             let answer = self
-                .answer_approval_reply(&msg.sender, reply, reply_to)
+                .answer_approval_reply(&msg.sender, reply, arrival, cursor.caught_up)
                 .await;
             cursor.record(inner_id, created_at, now);
-            persist_cursor(cursor, state_path);
+            persist_cursor(cursor, state_file);
             return Routed::Answered(answer);
         }
-        if dispatch_and_record(tx, msg, cursor, state_path, inner_id, created_at, now).await {
+        if dispatch_and_record(tx, msg, cursor, state_file, inner_id, created_at, now).await {
             Routed::Dispatched
         } else {
             Routed::BusClosed
@@ -890,26 +1046,21 @@ impl NostrChannel {
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<Vec<String>>>,
     {
-        // Register before sending, so a fast reply finds the prompt. The code
-        // is drawn under the lock so it cannot collide with a pending one.
+        // The number is saved before the prompt goes out, and registered
+        // before sending so a fast reply finds the prompt.
+        let number = self.take_approval_number()?;
+        let code = number.to_string();
         let (tx, mut rx) = oneshot::channel();
-        let code = {
-            let mut pending = self.pending_approvals.lock().await;
-            let mut code = new_approval_code();
-            while pending.contains_key(&code) {
-                code = new_approval_code();
-            }
-            pending.insert(
-                code.clone(),
-                PendingNostrApproval {
-                    sender: tx,
-                    requester: requester.to_string(),
-                    prompt_ids: Vec::new(),
-                },
-            );
-            code
-        };
-        let text = approval_prompt(&code, request);
+        self.pending_approvals.lock().await.insert(
+            code.clone(),
+            PendingNostrApproval {
+                sender: tx,
+                requester: requester.to_string(),
+                prompt_ids: Vec::new(),
+                sent_at: None,
+            },
+        );
+        let text = approval_prompt(number, request);
         let mut guard =
             PendingApprovalGuard::new(Arc::clone(&self.pending_approvals), code.clone());
 
@@ -917,6 +1068,7 @@ impl NostrChannel {
             Ok(Ok(prompt_ids)) => {
                 if let Some(entry) = self.pending_approvals.lock().await.get_mut(&code) {
                     entry.prompt_ids = prompt_ids;
+                    entry.sent_at = Some(tokio::time::Instant::now());
                 }
             }
             Ok(Err(error)) => {
@@ -934,7 +1086,7 @@ impl NostrChannel {
             }
             Err(_) => {
                 let response = self
-                    .resolve_after_deadline(&code, &mut rx, &send_text)
+                    .resolve_after_deadline(number, &mut rx, &send_text)
                     .await;
                 guard.disarm();
                 return Ok(response);
@@ -955,7 +1107,7 @@ impl NostrChannel {
             }
             Err(_) => {
                 let response = self
-                    .resolve_after_deadline(&code, &mut rx, &send_text)
+                    .resolve_after_deadline(number, &mut rx, &send_text)
                     .await;
                 guard.disarm();
                 response
@@ -970,7 +1122,7 @@ impl NostrChannel {
     /// is in flight, so it is taken rather than overridden.
     async fn resolve_after_deadline<F, Fut>(
         &self,
-        code: &str,
+        number: u64,
         rx: &mut oneshot::Receiver<ChannelApprovalResponse>,
         send_text: &F,
     ) -> AttributedApprovalResponse
@@ -982,16 +1134,21 @@ impl NostrChannel {
             ChannelApprovalResponse::Deny,
             ApprovalSource::TimedOut,
         );
-        let claimed = self.pending_approvals.lock().await.remove(code).is_some();
+        let claimed = self
+            .pending_approvals
+            .lock()
+            .await
+            .remove(&number.to_string())
+            .is_some();
         if claimed {
-            let notice = approval_notice("channel-nostr-approval-timed-out", code);
+            let notice = approval_notice("channel-nostr-approval-timed-out", number);
             let sent = tokio::time::timeout(APPROVAL_NOTICE_TIMEOUT, send_text(notice)).await;
             if !matches!(sent, Ok(Ok(_))) {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"code": code})),
+                        .with_attrs(::serde_json::json!({"number": number})),
                     "Failed to send Nostr approval timeout notice"
                 );
             }
@@ -1043,10 +1200,11 @@ impl Channel for NostrChannel {
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
         let listen_start = Timestamp::now().as_secs();
-        let state_path = self
-            .data_dir
-            .as_deref()
-            .map(|dir| inbox_state_path(dir, &self.alias));
+        let state_path = self.state_path();
+        let state_file = state_path.as_deref().map(|path| StateFile {
+            path,
+            next_approval: &self.next_approval,
+        });
         let saved = match state_path.as_deref() {
             Some(path) => InboxCursor::load(path)?,
             None => None,
@@ -1072,9 +1230,9 @@ impl Channel for NostrChannel {
             // time must be saved before listening, so a restart before the
             // first DM still catches up.
             None => {
-                let cursor = InboxCursor::starting_at(listen_start);
-                if let Some(path) = state_path.as_deref() {
-                    cursor.save(path)?;
+                let mut cursor = InboxCursor::starting_at(listen_start);
+                if let Some(file) = &state_file {
+                    file.save_cursor(&mut cursor)?;
                 }
                 (cursor, filter.limit(10))
             }
@@ -1116,6 +1274,7 @@ impl Channel for NostrChannel {
                 Ok(notification) => notification,
                 Err(e) => break Err(e).context("Nostr notification receiver failed"),
             };
+            let received_at = tokio::time::Instant::now();
 
             match notification {
                 RelayPoolNotification::Message {
@@ -1159,6 +1318,7 @@ impl Channel for NostrChannel {
                                         content,
                                         created_at,
                                         reply_targets(&event.tags),
+                                        is_reply(&event.tags),
                                     ))
                                 }
                                 Err(e) => {
@@ -1216,6 +1376,7 @@ impl Channel for NostrChannel {
                                         rumor.content.clone(),
                                         created_at,
                                         reply_targets(&rumor.tags),
+                                        is_reply(&rumor.tags),
                                     ))
                                 }
                                 Err(e) => {
@@ -1238,7 +1399,16 @@ impl Channel for NostrChannel {
                         _ => None,
                     };
 
-                    if let Some((inner_id, id, sender_hex, content, timestamp, reply_to)) = result {
+                    if let Some((
+                        inner_id,
+                        id,
+                        sender_hex,
+                        content,
+                        timestamp,
+                        reply_to,
+                        is_reply,
+                    )) = result
+                    {
                         let msg = ChannelMessage {
                             id,
                             sender: sender_hex.clone(),
@@ -1254,13 +1424,18 @@ impl Channel for NostrChannel {
 
                             ..Default::default()
                         };
+                        let arrival = Arrival {
+                            reply_to: &reply_to,
+                            is_reply,
+                            received_at,
+                        };
                         let routed = self
                             .route_inbound(
                                 &tx,
                                 msg,
-                                &reply_to,
+                                &arrival,
                                 &mut cursor,
-                                state_path.as_deref(),
+                                state_file.as_ref(),
                                 inner_id,
                             )
                             .await;
@@ -1320,7 +1495,7 @@ impl Channel for NostrChannel {
                         )
                     {
                         cursor.mark_caught_up();
-                        persist_cursor(&cursor, state_path.as_deref());
+                        persist_cursor(&mut cursor, state_file.as_ref());
                     }
                 }
             }
@@ -1703,13 +1878,18 @@ mod tests {
         cursor.save(&path).unwrap();
         let before = cursor.clone();
 
+        let counter = std::sync::Mutex::new(1);
+        let file = StateFile {
+            path: &path,
+            next_approval: &counter,
+        };
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         drop(rx);
         let delivered = dispatch_and_record(
             &tx,
             ChannelMessage::default(),
             &mut cursor,
-            Some(&path),
+            Some(&file),
             "bb".into(),
             T + 100,
             T + 200,
@@ -1726,6 +1906,11 @@ mod tests {
         let path = inbox_state_path(dir.path(), "nostr_test_alias");
         assert_eq!(InboxCursor::load(&path).unwrap(), None);
 
+        let counter = std::sync::Mutex::new(1);
+        let file = StateFile {
+            path: &path,
+            next_approval: &counter,
+        };
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let mut cursor = InboxCursor::starting_at(T);
         assert!(
@@ -1733,7 +1918,7 @@ mod tests {
                 &tx,
                 ChannelMessage::default(),
                 &mut cursor,
-                Some(&path),
+                Some(&file),
                 "aa".into(),
                 T,
                 T + 100,
@@ -1970,6 +2155,8 @@ mod tests {
 
     const REQUESTER: &str = "requester-hex";
     const PROMPT_ID: &str = "prompt-id";
+    /// Long enough after a prompt's send for a bare word to bind to it.
+    const SETTLED: Duration = Duration::from_secs(BARE_REPLY_MIN_DELAY.as_secs() + 1);
 
     async fn approval_channel() -> NostrChannel {
         NostrChannel::new(
@@ -2005,10 +2192,39 @@ mod tests {
         }
     }
 
-    async fn pending_code(ch: &NostrChannel) -> String {
+    /// A reply tagging `reply_to`, received `after` now.
+    fn arrival(reply_to: &[String], after: Duration) -> Arrival<'_> {
+        Arrival {
+            reply_to,
+            is_reply: !reply_to.is_empty(),
+            received_at: tokio::time::Instant::now() + after,
+        }
+    }
+
+    /// The number of some registered prompt, sent or not.
+    async fn pending_number(ch: &NostrChannel) -> u64 {
         loop {
-            if let Some(code) = ch.pending_approvals.lock().await.keys().next().cloned() {
-                return code;
+            if let Some(key) = ch.pending_approvals.lock().await.keys().next() {
+                return key.parse().unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Wait until `count` prompts have been sent; their numbers, lowest first.
+    async fn sent_numbers(ch: &NostrChannel, count: usize) -> Vec<u64> {
+        loop {
+            let mut numbers: Vec<u64> = ch
+                .pending_approvals
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, entry)| entry.sent_at.is_some())
+                .map(|(key, _)| key.parse().unwrap())
+                .collect();
+            if numbers.len() >= count {
+                numbers.sort_unstable();
+                return numbers;
             }
             tokio::task::yield_now().await;
         }
@@ -2018,13 +2234,22 @@ mod tests {
         tokio::time::Instant::now() + Duration::from_secs(60)
     }
 
+    async fn is_pending(ch: &NostrChannel, number: u64) -> bool {
+        ch.pending_approvals
+            .lock()
+            .await
+            .contains_key(&number.to_string())
+    }
+
     /// Run one approval for [`REQUESTER`] while `answer` replies as
-    /// `responder`; returns the decision, the reply's answer, all sent text
-    /// and the prompt's code.
+    /// `responder`, received `after` the prompt was sent, on a live listener;
+    /// returns the decision, the reply's answer, all sent text and the
+    /// prompt's number.
     async fn approve_with(
         responder: &str,
-        answer: impl Fn(&str) -> (String, Vec<String>),
-    ) -> (AttributedApprovalResponse, String, Vec<String>, String) {
+        after: Duration,
+        answer: impl Fn(u64) -> (String, Vec<String>),
+    ) -> (AttributedApprovalResponse, String, Vec<String>, u64) {
         let ch = approval_channel().await;
         let sent = Sent::default();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -2032,41 +2257,41 @@ mod tests {
         let (result, reply) = tokio::join!(
             ch.run_approval(REQUESTER, &request, deadline, recording_sender(&sent)),
             async {
-                let code = pending_code(&ch).await;
-                // Wait for the prompt ids, which arrive after the send.
-                while ch.pending_approvals.lock().await[&code]
-                    .prompt_ids
-                    .is_empty()
-                {
-                    tokio::task::yield_now().await;
-                }
-                let (text, reply_to) = answer(&code);
+                let number = sent_numbers(&ch, 1).await[0];
+                let (text, reply_to) = answer(number);
                 let reply = parse_approval_reply(&text).expect("approval-shaped reply");
-                (
-                    ch.answer_approval_reply(responder, reply, &reply_to).await,
-                    code,
-                )
+                let answer = ch
+                    .answer_approval_reply(responder, reply, &arrival(&reply_to, after), true)
+                    .await;
+                (answer, number)
             }
         );
         assert!(ch.pending_approvals.lock().await.is_empty());
         let sent = sent.lock().unwrap().clone();
-        let (reply, code) = reply;
-        (result.unwrap(), reply, sent, code)
+        let (reply, number) = reply;
+        (result.unwrap(), reply, sent, number)
+    }
+
+    fn number_required(word: &str) -> String {
+        get_required_cli_string_with_args(
+            "channel-nostr-approval-number-required",
+            &[("word", word)],
+        )
     }
 
     #[test]
-    fn prompt_shows_tool_args_position_and_coded_replies() {
+    fn prompt_shows_tool_args_position_and_numbered_replies() {
         let mut request = shell_request();
         request.arguments_summary = "Independent delegate \"a\" from \"b\"\nls -la".into();
         request.position = Some(zeroclaw_api::channel::ApprovalPosition { index: 2, total: 3 });
-        let prompt = approval_prompt("ab12cd", &request);
+        let prompt = approval_prompt(12, &request);
         for part in [
             "shell",
             "Independent delegate \"a\" from \"b\"\nls -la",
             &crate::util::approval_position_line(Some((2, 3))),
-            "approve ab12cd",
-            "deny ab12cd",
-            "always ab12cd",
+            "approve 12",
+            "deny 12",
+            "always 12",
         ] {
             assert!(prompt.contains(part), "{part:?} missing from {prompt:?}");
         }
@@ -2074,39 +2299,19 @@ mod tests {
     }
 
     #[test]
-    fn new_codes_contain_a_digit_and_parse_back() {
-        for _ in 0..500 {
-            let code = new_approval_code();
-            assert!(is_approval_code(&code), "{code:?}");
-            assert_eq!(
-                parse_approval_reply(&format!("approve {code}")),
-                Some(ApprovalReply::Coded {
-                    code,
-                    response: ChannelApprovalResponse::Approve
-                })
-            );
-        }
-    }
-
-    #[test]
     fn approval_replies_parse_case_insensitively() {
-        let coded = |code: &str, response| {
-            Some(ApprovalReply::Coded {
-                code: code.into(),
-                response,
-            })
-        };
+        let numbered = |number, response| Some(ApprovalReply::Numbered { number, response });
         assert_eq!(
-            parse_approval_reply("  Approve AB12CD "),
-            coded("ab12cd", ChannelApprovalResponse::Approve)
+            parse_approval_reply("  Approve 12 "),
+            numbered(12, ChannelApprovalResponse::Approve)
         );
         assert_eq!(
-            parse_approval_reply("DENY ab12cd."),
-            coded("ab12cd", ChannelApprovalResponse::Deny)
+            parse_approval_reply("DENY #12."),
+            numbered(12, ChannelApprovalResponse::Deny)
         );
         assert_eq!(
-            parse_approval_reply("always ab12cd"),
-            coded("ab12cd", ChannelApprovalResponse::AlwaysApprove)
+            parse_approval_reply("always 12 please"),
+            numbered(12, ChannelApprovalResponse::AlwaysApprove)
         );
         assert_eq!(
             parse_approval_reply("Approve"),
@@ -2115,11 +2320,29 @@ mod tests {
                 response: ChannelApprovalResponse::Approve
             })
         );
+        // Codes from earlier versions, all-digit ones included, are never
+        // read as numbers.
+        for (text, word) in [
+            ("approve 7f3a9c", "approve"),
+            ("Deny 000001", "deny"),
+            ("always ab12cd.", "always"),
+        ] {
+            assert_eq!(
+                parse_approval_reply(text),
+                Some(ApprovalReply::LegacyCode { word }),
+                "{text:?}"
+            );
+        }
         // Ordinary messages that merely start with a keyword reach the agent.
         for text in [
             "approve please",
             "always remember this",
-            "ab12cd approve",
+            "12 approve",
+            "approve #",
+            "approve +12",
+            "approve 0",
+            "approve 1x",
+            "approve 99999999999999999999999",
             "hi",
         ] {
             assert_eq!(parse_approval_reply(text), None, "{text:?}");
@@ -2127,30 +2350,223 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coded_reply_resolves_each_response() {
+    async fn numbered_reply_resolves_each_response() {
         for (word, expected) in [
             ("approve", ChannelApprovalResponse::Approve),
             ("deny", ChannelApprovalResponse::Deny),
             ("always", ChannelApprovalResponse::AlwaysApprove),
         ] {
-            let (result, reply, sent, code) =
-                approve_with(REQUESTER, |code| (format!("{word} {code}"), Vec::new())).await;
-            assert_eq!(result.response, expected);
-            assert_eq!(result.source, ApprovalSource::Operator);
-            assert_eq!(reply, approval_ack(&expected, &code));
-            assert_eq!(sent, vec![approval_prompt(&code, &shell_request())]);
+            for hash in ["", "#"] {
+                let (result, reply, sent, number) =
+                    approve_with(REQUESTER, Duration::ZERO, |number| {
+                        (format!("{word} {hash}{number}"), Vec::new())
+                    })
+                    .await;
+                assert_eq!(result.response, expected);
+                assert_eq!(result.source, ApprovalSource::Operator);
+                assert_eq!(reply, approval_ack(&expected, number));
+                assert_eq!(sent, vec![approval_prompt(number, &shell_request())]);
+            }
         }
     }
 
     #[tokio::test]
     async fn bare_word_replying_to_the_prompt_resolves_it() {
-        let (result, reply, _, code) =
-            approve_with(REQUESTER, |_| ("approve".into(), vec![PROMPT_ID.into()])).await;
-        assert_eq!(result.response, ChannelApprovalResponse::Approve);
-        assert_eq!(result.source, ApprovalSource::Operator);
+        // The e tag names the exact prompt, so even `always` and an
+        // immediate reply resolve.
+        for (word, expected) in [
+            ("approve", ChannelApprovalResponse::Approve),
+            ("always", ChannelApprovalResponse::AlwaysApprove),
+        ] {
+            let (result, reply, _, number) = approve_with(REQUESTER, Duration::ZERO, |_| {
+                (word.into(), vec![PROMPT_ID.into()])
+            })
+            .await;
+            assert_eq!(result.response, expected);
+            assert_eq!(result.source, ApprovalSource::Operator);
+            assert_eq!(reply, approval_ack(&expected, number));
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_word_resolves_the_only_prompt_once_settled() {
+        for (word, expected) in [
+            ("approve", ChannelApprovalResponse::Approve),
+            ("deny", ChannelApprovalResponse::Deny),
+        ] {
+            let (result, reply, _, number) =
+                approve_with(REQUESTER, SETTLED, |_| (word.into(), Vec::new())).await;
+            assert_eq!(result.response, expected);
+            assert_eq!(result.source, ApprovalSource::Operator);
+            assert_eq!(reply, approval_ack(&expected, number));
+        }
+    }
+
+    /// With one prompt pending for [`REQUESTER`], answer `text` (no tag)
+    /// received `after` its send on a listener that is `live`; returns the
+    /// answer and whether the prompt is still pending.
+    async fn bare_answer_to_one_prompt(text: &str, after: Duration, live: bool) -> (String, bool) {
+        let ch = approval_channel().await;
+        let sent = Sent::default();
+        let request = shell_request();
+        let waiting = ch.run_approval(REQUESTER, &request, far_deadline(), recording_sender(&sent));
+        tokio::pin!(waiting);
+        let number = tokio::select! {
+            _ = &mut waiting => panic!("nobody answered"),
+            numbers = sent_numbers(&ch, 1) => numbers[0],
+        };
+        let reply = parse_approval_reply(text).unwrap();
+        let answer = ch
+            .answer_approval_reply(REQUESTER, reply, &arrival(&[], after), live)
+            .await;
+        (answer, is_pending(&ch, number).await)
+    }
+
+    #[tokio::test]
+    async fn bare_word_within_the_delay_asks_for_the_number() {
+        let after = BARE_REPLY_MIN_DELAY - Duration::from_secs(1);
+        let (answer, pending) = bare_answer_to_one_prompt("approve", after, true).await;
+        assert_eq!(answer, number_required("approve"));
+        assert!(pending);
+    }
+
+    #[tokio::test]
+    async fn bare_always_asks_for_the_number() {
+        let (answer, pending) = bare_answer_to_one_prompt("always", SETTLED, true).await;
+        assert_eq!(answer, number_required("always"));
+        assert!(pending);
+    }
+
+    #[tokio::test]
+    async fn bare_word_replying_to_another_event_asks_for_the_number() {
+        // A reply to an expired prompt, or to an ambiguous thread, is not a
+        // new message: it must not fall back to the only pending prompt.
+        let ch = approval_channel().await;
+        let sent = Sent::default();
+        let request = shell_request();
+        let waiting = ch.run_approval(REQUESTER, &request, far_deadline(), recording_sender(&sent));
+        tokio::pin!(waiting);
+        let number = tokio::select! {
+            _ = &mut waiting => panic!("nobody answered"),
+            numbers = sent_numbers(&ch, 1) => numbers[0],
+        };
+        let expired_prompt = ["expired-prompt-id".to_string()];
+        let replies = [
+            arrival(&expired_prompt, SETTLED),
+            Arrival {
+                reply_to: &[],
+                is_reply: true,
+                received_at: tokio::time::Instant::now() + SETTLED,
+            },
+        ];
+        for arrival in &replies {
+            let reply = parse_approval_reply("approve").unwrap();
+            assert_eq!(
+                ch.answer_approval_reply(REQUESTER, reply, arrival, true)
+                    .await,
+                number_required("approve")
+            );
+            assert!(is_pending(&ch, number).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_word_during_catch_up_asks_for_the_number() {
+        let (answer, pending) = bare_answer_to_one_prompt("approve", SETTLED, false).await;
+        assert_eq!(answer, number_required("approve"));
+        assert!(pending);
+    }
+
+    #[tokio::test]
+    async fn bare_word_with_two_prompts_pending_asks_for_the_number() {
+        let ch = approval_channel().await;
+        let sent = Sent::default();
+        let request = shell_request();
+        let first = ch.run_approval(REQUESTER, &request, far_deadline(), recording_sender(&sent));
+        let second = ch.run_approval(REQUESTER, &request, far_deadline(), recording_sender(&sent));
+        tokio::pin!(first, second);
+        let numbers = tokio::select! {
+            _ = &mut first => panic!("nobody answered"),
+            _ = &mut second => panic!("nobody answered"),
+            numbers = sent_numbers(&ch, 2) => numbers,
+        };
+        assert_eq!(numbers, vec![1, 2]);
+        let reply = parse_approval_reply("approve").unwrap();
         assert_eq!(
-            reply,
-            approval_ack(&ChannelApprovalResponse::Approve, &code)
+            ch.answer_approval_reply(REQUESTER, reply, &arrival(&[], SETTLED), true)
+                .await,
+            number_required("approve")
+        );
+        assert!(is_pending(&ch, 1).await && is_pending(&ch, 2).await);
+    }
+
+    #[tokio::test]
+    async fn bare_word_received_before_a_new_prompt_never_resolves_it() {
+        // Catch-up after a restart delivers a bare word meant for a prompt of
+        // the old process. Its receive time precedes the new prompt's send,
+        // and until every relay finishes stored events the listener is not
+        // live; either keeps it from resolving the new prompt.
+        let ch = approval_channel().await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut cursor = InboxCursor::starting_at(T);
+        let early = tokio::time::Instant::now();
+        let sent = Sent::default();
+        let request = shell_request();
+        let waiting = ch.run_approval(REQUESTER, &request, far_deadline(), recording_sender(&sent));
+        tokio::pin!(waiting);
+        let number = tokio::select! {
+            _ = &mut waiting => panic!("nobody answered"),
+            numbers = sent_numbers(&ch, 1) => numbers[0],
+        };
+        let bare = |id: u64| ChannelMessage {
+            sender: REQUESTER.into(),
+            content: "approve".into(),
+            timestamp: T + id,
+            ..Default::default()
+        };
+        let replayed = [
+            (early, true),
+            (tokio::time::Instant::now() + SETTLED, false),
+        ];
+        for (index, (received_at, caught_up)) in replayed.into_iter().enumerate() {
+            cursor.caught_up = caught_up;
+            let arrival = Arrival {
+                reply_to: &[],
+                is_reply: false,
+                received_at,
+            };
+            let routed = ch
+                .route_inbound(
+                    &tx,
+                    bare(1),
+                    &arrival,
+                    &mut cursor,
+                    None,
+                    format!("old-{index}"),
+                )
+                .await;
+            assert_eq!(routed, Routed::Answered(number_required("approve")));
+            assert!(is_pending(&ch, number).await);
+        }
+        assert!(rx.try_recv().is_err(), "approval reply reached the agent");
+
+        // The same word sent live, after the delay, resolves it.
+        cursor.mark_caught_up();
+        let arrival = Arrival {
+            reply_to: &[],
+            is_reply: false,
+            received_at: tokio::time::Instant::now() + SETTLED,
+        };
+        let routed = ch
+            .route_inbound(&tx, bare(2), &arrival, &mut cursor, None, "live".into())
+            .await;
+        assert_eq!(
+            routed,
+            Routed::Answered(approval_ack(&ChannelApprovalResponse::Approve, number))
+        );
+        assert_eq!(
+            waiting.await.unwrap().response,
+            ChannelApprovalResponse::Approve
         );
     }
 
@@ -2172,16 +2588,12 @@ mod tests {
         assert_eq!(result.source, ApprovalSource::TimedOut);
         assert!(ch.pending_approvals.lock().await.is_empty());
         let sent = sent.lock().unwrap().clone();
-        assert_eq!(sent.len(), 2);
-        let code = sent[0]
-            .split_whitespace()
-            .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
-            .find(|w| is_approval_code(w))
-            .unwrap()
-            .to_string();
         assert_eq!(
-            sent[1],
-            approval_notice("channel-nostr-approval-timed-out", &code)
+            sent,
+            vec![
+                approval_prompt(1, &shell_request()),
+                approval_notice("channel-nostr-approval-timed-out", 1),
+            ]
         );
     }
 
@@ -2198,13 +2610,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let reply = ApprovalReply::Coded {
-            code: "ab12cd".into(),
+        let reply = ApprovalReply::Numbered {
+            number: 1,
             response: ChannelApprovalResponse::Approve,
         };
         assert_eq!(
-            ch.answer_approval_reply(REQUESTER, reply, &[]).await,
-            approval_notice("channel-nostr-approval-expired", "ab12cd")
+            ch.answer_approval_reply(REQUESTER, reply, &arrival(&[], SETTLED), true)
+                .await,
+            approval_notice("channel-nostr-approval-expired", 1)
         );
     }
 
@@ -2216,7 +2629,7 @@ mod tests {
         let waiting = ch.run_approval(REQUESTER, &request, far_deadline(), recording_sender(&sent));
         tokio::select! {
             _ = waiting => panic!("nobody answered"),
-            _ = pending_code(&ch) => {}
+            _ = pending_number(&ch) => {}
         }
         assert!(ch.pending_approvals.lock().await.is_empty());
     }
@@ -2228,48 +2641,26 @@ mod tests {
         let request = shell_request();
         let waiting = ch.run_approval(REQUESTER, &request, far_deadline(), recording_sender(&sent));
         tokio::pin!(waiting);
-        let code = tokio::select! {
+        let number = tokio::select! {
             _ = &mut waiting => panic!("nobody answered"),
-            code = pending_code(&ch) => code,
+            numbers = sent_numbers(&ch, 1) => numbers[0],
         };
         for (text, reply_to) in [
-            (format!("approve {code}"), vec![]),
+            (format!("approve {number}"), vec![]),
             ("approve".to_string(), vec![PROMPT_ID.to_string()]),
+            ("approve".to_string(), vec![]),
         ] {
             let reply = parse_approval_reply(&text).unwrap();
             let answer = ch
-                .answer_approval_reply("someone-else", reply, &reply_to)
+                .answer_approval_reply("someone-else", reply, &arrival(&reply_to, SETTLED), true)
                 .await;
             assert_ne!(
                 answer,
-                approval_ack(&ChannelApprovalResponse::Approve, &code),
+                approval_ack(&ChannelApprovalResponse::Approve, number),
                 "{text:?}"
             );
         }
-        assert!(ch.pending_approvals.lock().await.contains_key(&code));
-    }
-
-    #[tokio::test]
-    async fn bare_word_without_a_tag_asks_for_the_code() {
-        let ch = approval_channel().await;
-        let sent = Sent::default();
-        let request = shell_request();
-        let waiting = ch.run_approval(REQUESTER, &request, far_deadline(), recording_sender(&sent));
-        tokio::pin!(waiting);
-        let code = tokio::select! {
-            _ = &mut waiting => panic!("nobody answered"),
-            code = pending_code(&ch) => code,
-        };
-        let reply = parse_approval_reply("approve").unwrap();
-        assert_eq!(
-            ch.answer_approval_reply(REQUESTER, reply, &["other-event".into()])
-                .await,
-            get_required_cli_string_with_args(
-                "channel-nostr-approval-code-required",
-                &[("word", "approve")]
-            )
-        );
-        assert!(ch.pending_approvals.lock().await.contains_key(&code));
+        assert!(is_pending(&ch, number).await);
     }
 
     #[tokio::test]
@@ -2279,10 +2670,14 @@ mod tests {
         let send = move |_text: String| {
             let pending = Arc::clone(&pending);
             async move {
-                let code = pending.lock().await.keys().next().cloned().unwrap();
-                let resolution =
-                    resolve_approval(&pending, &code, REQUESTER, ChannelApprovalResponse::Approve)
-                        .await;
+                let key = pending.lock().await.keys().next().cloned().unwrap();
+                let resolution = resolve_approval(
+                    &pending,
+                    key.parse().unwrap(),
+                    REQUESTER,
+                    ChannelApprovalResponse::Approve,
+                )
+                .await;
                 assert_eq!(resolution, PendingApprovalResolution::Resolved);
                 Err::<Vec<String>, _>(anyhow::Error::msg("later part failed"))
             }
@@ -2293,6 +2688,77 @@ mod tests {
             .unwrap();
         assert_eq!(result.response, ChannelApprovalResponse::Approve);
         assert_eq!(result.source, ApprovalSource::Operator);
+    }
+
+    #[tokio::test]
+    async fn approval_numbers_persist_across_restart_and_never_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = inbox_state_path(dir.path(), "nostr_test_alias");
+        let first = approval_channel().await.with_data_dir(dir.path().into());
+        assert_eq!(first.take_approval_number().unwrap(), 1);
+        assert_eq!(first.take_approval_number().unwrap(), 2);
+
+        // A listener cursor loaded before those numbers were taken does not
+        // roll the saved counter back.
+        let mut cursor = InboxCursor::starting_at(T);
+        StateFile {
+            path: &path,
+            next_approval: &first.next_approval,
+        }
+        .save_cursor(&mut cursor)
+        .unwrap();
+        assert_eq!(InboxCursor::load(&path).unwrap().unwrap().next_approval, 3);
+
+        let restarted = approval_channel().await.with_data_dir(dir.path().into());
+        assert_eq!(restarted.take_approval_number().unwrap(), 3);
+        let restarted_again = approval_channel().await.with_data_dir(dir.path().into());
+        assert_eq!(restarted_again.take_approval_number().unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn state_file_without_a_counter_loads_and_keeps_its_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = inbox_state_path(dir.path(), "nostr_test_alias");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(r#"{{"floor":{T},"newest":{T},"delivered":{{"aa":{T}}}}}"#),
+        )
+        .unwrap();
+        let loaded = InboxCursor::load(&path).unwrap().unwrap();
+        assert_eq!(loaded.next_approval, 0);
+        assert!(!loaded.admits("aa", T));
+
+        let ch = approval_channel().await.with_data_dir(dir.path().into());
+        assert_eq!(ch.take_approval_number().unwrap(), 1);
+        let saved = InboxCursor::load(&path).unwrap().unwrap();
+        assert_eq!(saved.next_approval, 2);
+        assert_eq!(
+            (saved.floor, saved.delivered),
+            (loaded.floor, loaded.delivered)
+        );
+    }
+
+    #[tokio::test]
+    async fn number_is_saved_before_its_prompt_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = inbox_state_path(dir.path(), "nostr_test_alias");
+        let ch = approval_channel().await.with_data_dir(dir.path().into());
+        let saved = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let send = {
+            let saved = Arc::clone(&saved);
+            move |text: String| {
+                let state = InboxCursor::load(&path).unwrap().unwrap();
+                saved.lock().unwrap().push((text, state.next_approval));
+                std::future::ready(Ok(vec![PROMPT_ID.to_string()]))
+            }
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+        ch.run_approval(REQUESTER, &shell_request(), deadline, send)
+            .await
+            .unwrap();
+        let saved = saved.lock().unwrap().clone();
+        assert_eq!(saved[0], (approval_prompt(1, &shell_request()), 2));
     }
 
     #[test]
@@ -2307,27 +2773,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn caught_up_reply_with_unknown_code_is_answered_not_forwarded() {
+    async fn caught_up_reply_with_a_used_number_is_answered_not_forwarded() {
         // After a restart, catch-up can deliver an approval reply whose prompt
         // died with the old process.
         let ch = approval_channel().await;
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let mut cursor = InboxCursor::starting_at(T);
+        let now = arrival(&[], Duration::ZERO);
         let msg = ChannelMessage {
             sender: REQUESTER.into(),
-            content: "approve ab12cd".into(),
+            content: "approve 7".into(),
             timestamp: T + 5,
             ..Default::default()
         };
         let routed = ch
-            .route_inbound(&tx, msg, &[], &mut cursor, None, "reply-id".into())
+            .route_inbound(&tx, msg, &now, &mut cursor, None, "reply-id".into())
             .await;
         assert_eq!(
             routed,
-            Routed::Answered(approval_notice("channel-nostr-approval-expired", "ab12cd"))
+            Routed::Answered(approval_notice("channel-nostr-approval-expired", 7))
         );
         assert!(rx.try_recv().is_err(), "approval reply reached the agent");
         assert!(!cursor.admits("reply-id", T + 5), "reply not recorded");
+
+        // A reply with a code from before an upgrade is answered too.
+        let legacy = ChannelMessage {
+            sender: REQUESTER.into(),
+            content: "approve 000001".into(),
+            timestamp: T + 5,
+            ..Default::default()
+        };
+        let routed = ch
+            .route_inbound(&tx, legacy, &now, &mut cursor, None, "legacy-id".into())
+            .await;
+        assert_eq!(routed, Routed::Answered(number_required("approve")));
+        assert!(rx.try_recv().is_err(), "legacy reply reached the agent");
 
         // A bare word is answered too, and an ordinary message is forwarded.
         let bare = ChannelMessage {
@@ -2337,7 +2817,7 @@ mod tests {
             ..Default::default()
         };
         let routed = ch
-            .route_inbound(&tx, bare, &[], &mut cursor, None, "bare-id".into())
+            .route_inbound(&tx, bare, &now, &mut cursor, None, "bare-id".into())
             .await;
         assert!(matches!(routed, Routed::Answered(_)));
         assert!(rx.try_recv().is_err());
@@ -2348,7 +2828,7 @@ mod tests {
             ..Default::default()
         };
         let routed = ch
-            .route_inbound(&tx, normal, &[], &mut cursor, None, "normal-id".into())
+            .route_inbound(&tx, normal, &now, &mut cursor, None, "normal-id".into())
             .await;
         assert_eq!(routed, Routed::Dispatched);
         assert_eq!(rx.try_recv().unwrap().content, "approve please");

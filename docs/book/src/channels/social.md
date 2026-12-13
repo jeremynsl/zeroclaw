@@ -37,7 +37,7 @@ worse than one it answers five seconds late.
 - **Inbound:** kind-1 (text), kind-4 (DM, NIP-04), and kind-1059 (gift-wrap, NIP-17).
 - **Outbound:** same kinds. Zap handling is experimental.
 - **Relays:** the agent connects to all listed relays; use 3–5 for reliability. If `relays` is omitted, ZeroClaw connects to a built-in set of popular public relays.
-- **Tool approvals:** the agent DMs the requester a prompt with a code; reply `approve <code>`, `deny <code>` or `always <code>`, or reply to the prompt itself with the bare word. A bare word with no code approves nothing. Unanswered prompts are denied after `approval_timeout_secs` (default 300). A coded reply to a prompt that expired or died with a restart is answered as expired; no approval reply is ever passed to the agent.
+- **Tool approvals:** the agent DMs the requester a numbered prompt; reply `approve 12`, `deny 12` or `always 12` (`#12` also works), or reply to the prompt itself with the bare word. Numbers come from a counter saved in the channel's state file before each prompt is sent, so they never repeat across restarts. A bare `approve` or `deny` sent as a new message works only when exactly one prompt is waiting for you and it was sent at least 10 seconds before your reply arrived; a bare `always` always needs the number. Otherwise the channel asks for the number. Unanswered prompts are denied after `approval_timeout_secs` (default 300). A numbered reply to a prompt that expired or died with a restart is answered as expired; no approval reply is ever passed to the agent.
 
 ## Twitter / X
 
