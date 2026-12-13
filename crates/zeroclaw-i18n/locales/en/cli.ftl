@@ -1777,6 +1777,12 @@ channel-telegram-approval-ack-denied = Denied
 channel-telegram-approval-ack-not-accepted = Approval not accepted
 channel-telegram-approval-ack-unknown = Unknown action
 channel-telegram-approval-ack-already-resolved = Approval already resolved
+channel-nostr-approval-approved = Approved ({ $code })
+channel-nostr-approval-always-approved = Always approved ({ $code })
+channel-nostr-approval-denied = Denied ({ $code })
+channel-nostr-approval-timed-out = Timed out: denied ({ $code })
+channel-nostr-approval-expired = Expired: nothing approved ({ $code })
+channel-nostr-approval-code-required = Nothing approved: add the code from the request, like "{ $word } <code>".
 channel-telegram-model-picker-provider-title = Current: { $provider } / { $model }
     Choose a provider:
 channel-telegram-model-picker-model-title = Choose a model from { $provider }:
