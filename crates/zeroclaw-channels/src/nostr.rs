@@ -222,10 +222,49 @@ const APPROVAL_CLAIM_GRACE: Duration = Duration::from_secs(5);
 /// the runtime's deny.
 const APPROVAL_NOTICE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A bare `approve` or `deny` sent as a new message resolves the only pending
-/// prompt only when it reached the bot at least this long after the prompt
-/// was sent, so a word typed for an earlier prompt cannot land on a new one.
-const BARE_REPLY_MIN_DELAY: Duration = Duration::from_secs(10);
+/// A bare `approve` or `deny` sent as a new message does not resolve a prompt
+/// when an earlier prompt to the same requester ended unanswered (timed out,
+/// withdrawn or failed to send) less than this long before the word reached
+/// the bot, so a word typed for the ended prompt does not land on a prompt
+/// sent soon after it.
+const BARE_REPLY_AFTER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// When each requester's latest prompt ended without an operator answer, by
+/// requester hex. In memory only, like the prompts themselves.
+type UnansweredEndings = std::sync::Mutex<HashMap<String, tokio::time::Instant>>;
+
+/// Records the requester's prompt as ended unanswered when dropped, unless
+/// disarmed: it covers a request withdrawn by dropping its future.
+struct UnansweredMark<'a> {
+    endings: &'a UnansweredEndings,
+    requester: Option<&'a str>,
+}
+
+impl UnansweredMark<'_> {
+    fn disarm(&mut self) {
+        self.requester = None;
+    }
+}
+
+impl Drop for UnansweredMark<'_> {
+    fn drop(&mut self) {
+        if let Some(requester) = self.requester.take() {
+            record_unanswered_ending(self.endings, requester);
+        }
+    }
+}
+
+/// Record that a prompt to `requester` ended unanswered now.
+fn record_unanswered_ending(endings: &UnansweredEndings, requester: &str) {
+    let now = tokio::time::Instant::now();
+    let mut endings = endings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Entries past the window can no longer block a reply, so pruning them
+    // here keeps the map to requesters with a recent ending.
+    endings.retain(|_, ended| now.saturating_duration_since(*ended) < BARE_REPLY_AFTER_TIMEOUT);
+    endings.insert(requester.to_string(), now);
+}
 
 /// A tool approval prompt waiting for its requester's reply.
 struct PendingNostrApproval {
@@ -696,6 +735,9 @@ pub struct NostrChannel {
     /// Seconds to wait for an approval reply before denying. Set from
     /// `channels.nostr.<alias>.approval_timeout_secs`.
     approval_timeout_secs: u64,
+    /// When each requester's latest prompt ended unanswered; see
+    /// [`BARE_REPLY_AFTER_TIMEOUT`].
+    unanswered_endings: UnansweredEndings,
 }
 
 impl NostrChannel {
@@ -735,6 +777,7 @@ impl NostrChannel {
             pending_approvals: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             next_approval: std::sync::Mutex::new(1),
             approval_timeout_secs: 300,
+            unanswered_endings: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -925,8 +968,9 @@ impl NostrChannel {
     /// or `deny` resolves a prompt only when all hold: the listener
     /// is `live` (past catch-up, so the word is not a replay from before a
     /// restart), exactly one prompt is pending for this responder (a DM chat
-    /// is its sender), and that prompt's send completed at least
-    /// [`BARE_REPLY_MIN_DELAY`] before the word reached the bot. Bare
+    /// is its sender), that prompt's send completed before the word reached
+    /// the bot, and no earlier prompt to this responder ended unanswered
+    /// within [`BARE_REPLY_AFTER_TIMEOUT`] before it. Bare
     /// `always` extends beyond this call, so it always needs the number.
     /// Otherwise the answer asks for the number.
     async fn answer_approval_reply(
@@ -960,10 +1004,10 @@ impl NostrChannel {
                             let mut mine = pending.iter().filter(|(_, e)| e.requester == responder);
                             match (mine.next(), mine.next()) {
                                 (Some((key, entry)), None)
-                                    if entry.sent_at.is_some_and(|sent| {
-                                        arrival.received_at.saturating_duration_since(sent)
-                                            >= BARE_REPLY_MIN_DELAY
-                                    }) =>
+                                    if entry
+                                        .sent_at
+                                        .is_some_and(|sent| arrival.received_at >= sent)
+                                        && !self.ended_unanswered_recently(responder, arrival) =>
                                 {
                                     Some(key.clone())
                                 }
@@ -1001,6 +1045,18 @@ impl NostrChannel {
         }
     }
 
+    /// Whether a prompt to `responder` ended unanswered less than
+    /// [`BARE_REPLY_AFTER_TIMEOUT`] before `arrival`, or after it.
+    fn ended_unanswered_recently(&self, responder: &str, arrival: &Arrival<'_>) -> bool {
+        self.unanswered_endings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(responder)
+            .is_some_and(|ended| {
+                arrival.received_at.saturating_duration_since(*ended) < BARE_REPLY_AFTER_TIMEOUT
+            })
+    }
+
     /// Route an inbound DM from an allowed sender, dated by its
     /// `timestamp`. An approval reply is answered here and never reaches the
     /// agent; anything else is queued. Both are recorded in the cursor, so a
@@ -1034,7 +1090,8 @@ impl NostrChannel {
     /// Prompt `requester` (hex) through `send_text` and wait until `deadline`
     /// for a reply. On timeout the prompt is withdrawn, a timed-out notice is
     /// sent, and the result is a deny attributed to the timeout. Dropping the
-    /// future withdraws the prompt.
+    /// future withdraws the prompt. Any ending other than an operator answer
+    /// is recorded for [`BARE_REPLY_AFTER_TIMEOUT`].
     async fn run_approval<F, Fut>(
         &self,
         requester: &str,
@@ -1063,6 +1120,12 @@ impl NostrChannel {
         let text = approval_prompt(number, request);
         let mut guard =
             PendingApprovalGuard::new(Arc::clone(&self.pending_approvals), code.clone());
+        // Declared after the guard so a withdrawal records the ending before
+        // the guard removes the prompt. Every other ending disarms it.
+        let mut withdrawn = UnansweredMark {
+            endings: &self.unanswered_endings,
+            requester: Some(requester),
+        };
 
         match tokio::time::timeout_at(deadline, send_text(text)).await {
             Ok(Ok(prompt_ids)) => {
@@ -1074,8 +1137,16 @@ impl NostrChannel {
             Ok(Err(error)) => {
                 // A reply to a part that did arrive may have claimed the
                 // prompt first; its answer was acknowledged, so it stands.
-                let claimed = self.pending_approvals.lock().await.remove(&code).is_some();
+                let claimed = {
+                    let mut pending = self.pending_approvals.lock().await;
+                    let claimed = pending.remove(&code).is_some();
+                    if claimed {
+                        record_unanswered_ending(&self.unanswered_endings, requester);
+                    }
+                    claimed
+                };
                 guard.disarm();
+                withdrawn.disarm();
                 if !claimed
                     && let Ok(Ok(response)) =
                         tokio::time::timeout(APPROVAL_CLAIM_GRACE, &mut rx).await
@@ -1086,9 +1157,10 @@ impl NostrChannel {
             }
             Err(_) => {
                 let response = self
-                    .resolve_after_deadline(number, &mut rx, &send_text)
+                    .resolve_after_deadline(requester, number, &mut rx, &send_text)
                     .await;
                 guard.disarm();
+                withdrawn.disarm();
                 return Ok(response);
             }
         }
@@ -1096,9 +1168,12 @@ impl NostrChannel {
         let response = match tokio::time::timeout_at(deadline, &mut rx).await {
             Ok(Ok(response)) => {
                 guard.disarm();
+                withdrawn.disarm();
                 AttributedApprovalResponse::operator(response)
             }
             Ok(Err(_)) => {
+                record_unanswered_ending(&self.unanswered_endings, requester);
+                withdrawn.disarm();
                 guard.remove().await;
                 AttributedApprovalResponse::from_runtime(
                     ChannelApprovalResponse::Deny,
@@ -1107,9 +1182,10 @@ impl NostrChannel {
             }
             Err(_) => {
                 let response = self
-                    .resolve_after_deadline(number, &mut rx, &send_text)
+                    .resolve_after_deadline(requester, number, &mut rx, &send_text)
                     .await;
                 guard.disarm();
+                withdrawn.disarm();
                 response
             }
         };
@@ -1122,6 +1198,7 @@ impl NostrChannel {
     /// is in flight, so it is taken rather than overridden.
     async fn resolve_after_deadline<F, Fut>(
         &self,
+        requester: &str,
         number: u64,
         rx: &mut oneshot::Receiver<ChannelApprovalResponse>,
         send_text: &F,
@@ -1134,12 +1211,16 @@ impl NostrChannel {
             ChannelApprovalResponse::Deny,
             ApprovalSource::TimedOut,
         );
-        let claimed = self
-            .pending_approvals
-            .lock()
-            .await
-            .remove(&number.to_string())
-            .is_some();
+        let claimed = {
+            let mut pending = self.pending_approvals.lock().await;
+            let claimed = pending.remove(&number.to_string()).is_some();
+            // Recorded before the lock is released, so no bare word can
+            // reach another pending prompt while the notice is sent.
+            if claimed {
+                record_unanswered_ending(&self.unanswered_endings, requester);
+            }
+            claimed
+        };
         if claimed {
             let notice = approval_notice("channel-nostr-approval-timed-out", number);
             let sent = tokio::time::timeout(APPROVAL_NOTICE_TIMEOUT, send_text(notice)).await;
@@ -2155,8 +2236,6 @@ mod tests {
 
     const REQUESTER: &str = "requester-hex";
     const PROMPT_ID: &str = "prompt-id";
-    /// Long enough after a prompt's send for a bare word to bind to it.
-    const SETTLED: Duration = Duration::from_secs(BARE_REPLY_MIN_DELAY.as_secs() + 1);
 
     async fn approval_channel() -> NostrChannel {
         NostrChannel::new(
@@ -2389,13 +2468,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bare_word_resolves_the_only_prompt_once_settled() {
+    async fn bare_word_resolves_the_only_prompt_at_once() {
         for (word, expected) in [
             ("approve", ChannelApprovalResponse::Approve),
             ("deny", ChannelApprovalResponse::Deny),
         ] {
             let (result, reply, _, number) =
-                approve_with(REQUESTER, SETTLED, |_| (word.into(), Vec::new())).await;
+                approve_with(REQUESTER, Duration::ZERO, |_| (word.into(), Vec::new())).await;
             assert_eq!(result.response, expected);
             assert_eq!(result.source, ApprovalSource::Operator);
             assert_eq!(reply, approval_ack(&expected, number));
@@ -2422,17 +2501,157 @@ mod tests {
         (answer, is_pending(&ch, number).await)
     }
 
+    /// How an earlier prompt ended before the one a bare word answers.
+    enum Ending {
+        TimedOut,
+        Withdrawn,
+        Answered,
+    }
+
+    /// End a prompt to `earlier` as `ending`, then send a new prompt to
+    /// [`REQUESTER`] and answer it with a bare `approve` received `after` the
+    /// ending; returns the answer and whether the new prompt is still pending.
+    async fn bare_approve_after(earlier: &str, ending: Ending, after: Duration) -> (String, bool) {
+        let ch = approval_channel().await;
+        let sent = Sent::default();
+        let request = shell_request();
+        match ending {
+            Ending::TimedOut => {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+                let result = ch
+                    .run_approval(earlier, &request, deadline, recording_sender(&sent))
+                    .await
+                    .unwrap();
+                assert_eq!(result.source, ApprovalSource::TimedOut);
+            }
+            Ending::Withdrawn => {
+                let waiting =
+                    ch.run_approval(earlier, &request, far_deadline(), recording_sender(&sent));
+                tokio::select! {
+                    _ = waiting => panic!("nobody answered"),
+                    _ = sent_numbers(&ch, 1) => {}
+                }
+            }
+            Ending::Answered => {
+                let waiting =
+                    ch.run_approval(earlier, &request, far_deadline(), recording_sender(&sent));
+                let (result, ()) = tokio::join!(waiting, async {
+                    let number = sent_numbers(&ch, 1).await[0];
+                    let resolution = resolve_approval(
+                        &ch.pending_approvals,
+                        number,
+                        earlier,
+                        ChannelApprovalResponse::Approve,
+                    )
+                    .await;
+                    assert_eq!(resolution, PendingApprovalResolution::Resolved);
+                });
+                assert_eq!(result.unwrap().source, ApprovalSource::Operator);
+            }
+        }
+        assert!(ch.pending_approvals.lock().await.is_empty());
+        let received_at = tokio::time::Instant::now() + after;
+        let waiting = ch.run_approval(REQUESTER, &request, far_deadline(), recording_sender(&sent));
+        tokio::pin!(waiting);
+        let number = tokio::select! {
+            _ = &mut waiting => panic!("nobody answered"),
+            numbers = sent_numbers(&ch, 1) => numbers[0],
+        };
+        let arrival = Arrival {
+            reply_to: &[],
+            is_reply: false,
+            received_at: received_at.max(tokio::time::Instant::now()),
+        };
+        let reply = parse_approval_reply("approve").unwrap();
+        let answer = ch
+            .answer_approval_reply(REQUESTER, reply, &arrival, true)
+            .await;
+        (answer, is_pending(&ch, number).await)
+    }
+
     #[tokio::test]
-    async fn bare_word_within_the_delay_asks_for_the_number() {
-        let after = BARE_REPLY_MIN_DELAY - Duration::from_secs(1);
-        let (answer, pending) = bare_answer_to_one_prompt("approve", after, true).await;
-        assert_eq!(answer, number_required("approve"));
-        assert!(pending);
+    async fn bare_word_soon_after_an_unanswered_prompt_asks_for_the_number() {
+        // A word typed for the ended prompt must not land on the new one.
+        for ending in [Ending::TimedOut, Ending::Withdrawn] {
+            let (answer, pending) = bare_approve_after(REQUESTER, ending, Duration::ZERO).await;
+            assert_eq!(answer, number_required("approve"));
+            assert!(pending);
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_word_while_a_timeout_notice_is_sending_asks_for_the_number() {
+        // Prompt 1 times out while prompt 2 waits; its notice never finishes
+        // sending, yet the ending already blocks a bare word.
+        let ch = approval_channel().await;
+        let request = shell_request();
+        let notice = approval_notice("channel-nostr-approval-timed-out", 1);
+        let send = |text: String| {
+            let stalls = text == notice;
+            async move {
+                if stalls {
+                    std::future::pending::<()>().await;
+                }
+                Ok(vec![PROMPT_ID.to_string()])
+            }
+        };
+        let short = tokio::time::Instant::now() + Duration::from_millis(10);
+        let first = ch.run_approval(REQUESTER, &request, short, send);
+        let second = ch.run_approval(REQUESTER, &request, far_deadline(), send);
+        tokio::pin!(first, second);
+        let only_second = async {
+            loop {
+                let pending = ch.pending_approvals.lock().await;
+                if pending.len() == 1 && pending.get("2").is_some_and(|e| e.sent_at.is_some()) {
+                    return;
+                }
+                drop(pending);
+                tokio::task::yield_now().await;
+            }
+        };
+        // Biased so the first prompt takes number 1.
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("the notice stalls"),
+            _ = &mut second => panic!("nobody answered"),
+            () = only_second => {}
+        }
+        let reply = parse_approval_reply("approve").unwrap();
+        assert_eq!(
+            ch.answer_approval_reply(REQUESTER, reply, &arrival(&[], Duration::ZERO), true)
+                .await,
+            number_required("approve")
+        );
+        assert!(is_pending(&ch, 2).await);
+    }
+
+    #[tokio::test]
+    async fn bare_word_past_the_window_after_a_timeout_resolves() {
+        let after = BARE_REPLY_AFTER_TIMEOUT + Duration::from_secs(1);
+        let (answer, pending) = bare_approve_after(REQUESTER, Ending::TimedOut, after).await;
+        assert_eq!(answer, approval_ack(&ChannelApprovalResponse::Approve, 2));
+        assert!(!pending);
+    }
+
+    #[tokio::test]
+    async fn bare_word_after_an_answered_prompt_resolves() {
+        let (answer, pending) =
+            bare_approve_after(REQUESTER, Ending::Answered, Duration::ZERO).await;
+        assert_eq!(answer, approval_ack(&ChannelApprovalResponse::Approve, 2));
+        assert!(!pending);
+    }
+
+    #[tokio::test]
+    async fn timeout_for_another_requester_does_not_block_a_bare_word() {
+        let (answer, pending) =
+            bare_approve_after("other-requester-hex", Ending::TimedOut, Duration::ZERO).await;
+        assert_eq!(answer, approval_ack(&ChannelApprovalResponse::Approve, 2));
+        assert!(!pending);
     }
 
     #[tokio::test]
     async fn bare_always_asks_for_the_number() {
-        let (answer, pending) = bare_answer_to_one_prompt("always", SETTLED, true).await;
+        let (answer, pending) = bare_answer_to_one_prompt("always", Duration::ZERO, true).await;
         assert_eq!(answer, number_required("always"));
         assert!(pending);
     }
@@ -2452,11 +2671,11 @@ mod tests {
         };
         let expired_prompt = ["expired-prompt-id".to_string()];
         let replies = [
-            arrival(&expired_prompt, SETTLED),
+            arrival(&expired_prompt, Duration::ZERO),
             Arrival {
                 reply_to: &[],
                 is_reply: true,
-                received_at: tokio::time::Instant::now() + SETTLED,
+                received_at: tokio::time::Instant::now(),
             },
         ];
         for arrival in &replies {
@@ -2472,7 +2691,7 @@ mod tests {
 
     #[tokio::test]
     async fn bare_word_during_catch_up_asks_for_the_number() {
-        let (answer, pending) = bare_answer_to_one_prompt("approve", SETTLED, false).await;
+        let (answer, pending) = bare_answer_to_one_prompt("approve", Duration::ZERO, false).await;
         assert_eq!(answer, number_required("approve"));
         assert!(pending);
     }
@@ -2493,7 +2712,7 @@ mod tests {
         assert_eq!(numbers, vec![1, 2]);
         let reply = parse_approval_reply("approve").unwrap();
         assert_eq!(
-            ch.answer_approval_reply(REQUESTER, reply, &arrival(&[], SETTLED), true)
+            ch.answer_approval_reply(REQUESTER, reply, &arrival(&[], Duration::ZERO), true)
                 .await,
             number_required("approve")
         );
@@ -2524,10 +2743,7 @@ mod tests {
             timestamp: T + id,
             ..Default::default()
         };
-        let replayed = [
-            (early, true),
-            (tokio::time::Instant::now() + SETTLED, false),
-        ];
+        let replayed = [(early, true), (tokio::time::Instant::now(), false)];
         for (index, (received_at, caught_up)) in replayed.into_iter().enumerate() {
             cursor.caught_up = caught_up;
             let arrival = Arrival {
@@ -2550,12 +2766,12 @@ mod tests {
         }
         assert!(rx.try_recv().is_err(), "approval reply reached the agent");
 
-        // The same word sent live, after the delay, resolves it.
+        // The same word sent live resolves it.
         cursor.mark_caught_up();
         let arrival = Arrival {
             reply_to: &[],
             is_reply: false,
-            received_at: tokio::time::Instant::now() + SETTLED,
+            received_at: tokio::time::Instant::now(),
         };
         let routed = ch
             .route_inbound(&tx, bare(2), &arrival, &mut cursor, None, "live".into())
@@ -2615,7 +2831,7 @@ mod tests {
             response: ChannelApprovalResponse::Approve,
         };
         assert_eq!(
-            ch.answer_approval_reply(REQUESTER, reply, &arrival(&[], SETTLED), true)
+            ch.answer_approval_reply(REQUESTER, reply, &arrival(&[], Duration::ZERO), true)
                 .await,
             approval_notice("channel-nostr-approval-expired", 1)
         );
@@ -2652,7 +2868,12 @@ mod tests {
         ] {
             let reply = parse_approval_reply(&text).unwrap();
             let answer = ch
-                .answer_approval_reply("someone-else", reply, &arrival(&reply_to, SETTLED), true)
+                .answer_approval_reply(
+                    "someone-else",
+                    reply,
+                    &arrival(&reply_to, Duration::ZERO),
+                    true,
+                )
                 .await;
             assert_ne!(
                 answer,
